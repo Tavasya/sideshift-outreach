@@ -1,4 +1,4 @@
-# Publish only the script, dependencies, instructions, and master list.
+# Publish the script, dependencies, instructions, master list, and shared invite history.
 /*
 !/.gitignore
 !/README.md
@@ -6,3 +6,4 @@
 !/package.json
 !/package-lock.json
 !/SideShift Outreach.csv
+!/invited.json
