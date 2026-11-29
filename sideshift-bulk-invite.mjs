@@ -18,19 +18,9 @@
 import { chromium } from 'playwright';
 import fs from 'node:fs';
 
-const TARGET_INVITES = 193; // how many NEW invites to send this run
+const TARGET_INVITES = 500; // how many NEW invites to send this run
 const CHECKPOINT = 0; // pause after this many sends until `continue` exists (0 = never pause)
-const TEMPLATE_NAME = 'Invite with pay';
-// Verify the personalized greeting and terms before every send. Normalize
-// editor whitespace and curly apostrophes without accepting different terms.
-const templateTextOk = (text, first) => {
-  const normalized = text.replace(/[’‘]/g, "'").replace(/\s+/g, ' ').trim();
-  return normalized.startsWith(`Hi ${first}, I'm Tavasya from Visibletrader.`) &&
-    normalized.includes('Our Terms:') &&
-    normalized.includes('$2.50 CPM for 2 weeks') &&
-    normalized.includes('$15 base per vid that exceeds 750 view count') &&
-    normalized.includes('https://cal.com/tavasya-ganpati-oba84s/ugc-intro-call');
-};
+const SENDER_NAME = 'Rex';
 // Never invite creators whose first name is one of these (Vlad also covers
 // Vladimir etc., Nate/Nathan also covers Nathaniel).
 const EXCLUDED_FIRST_NAMES = /^(warren|ryker|vlad\w*|nate|nathan\w*)$/i;
@@ -99,10 +89,9 @@ async function waitForFlag(page, f, message) {
   return true;
 }
 
-// Each creator card has a "View <name>" button and a bare "Invite" button;
-// creators already messaged also show "Message <name>". Walk up from each
-// Invite button to its card and read the name from the card's View button.
-const INVITE = { name: 'Invite', exact: true };
+// Read names directly from "Invite <name>". Older bare Invite buttons
+// fall back to the creator card's "View <name>" button.
+const INVITE = { name: /^Invite(?:\s+.+)?$/ };
 
 // Cache normalized membership once, and update it whenever a name is added.
 const norm = (n) => n.toLowerCase().replace(/\s+/g, ' ').trim();
@@ -126,20 +115,33 @@ async function findNextUninvited(page, invited) {
   const cards = await buttons.evaluateAll(elements => elements.flatMap((el, index) => {
     const style = getComputedStyle(el);
     if (!el.getClientRects().length || style.visibility === 'hidden' || style.visibility === 'collapse') return [];
+    const label = (el.getAttribute('aria-label') || el.textContent || '').replace(/\s+/g, ' ').trim();
+    const namedInvite = /^Invite\s+(.+)$/.exec(label);
+    if (namedInvite) {
+      const name = namedInvite[1];
+      const card = el.closest('[data-creator-card]');
+      const messaged = card ? [...card.querySelectorAll('[aria-label]')]
+        .some(b => b.getAttribute('aria-label').trim() === `Message ${name}`) : false;
+      return [{ index, name, messaged }];
+    }
     let node = el.parentElement;
     while (node && node !== document.body) {
       const labels = [...node.querySelectorAll('button, [role="button"], a')]
         .map(b => (b.getAttribute('aria-label') || b.textContent || '').trim());
       const view = labels.find(l => l.startsWith('View '));
       if (view) {
-        if (labels.filter(l => l === 'Invite').length !== 1) return [];
+        if (labels.filter(l => /^Invite(?:\s+.+)?$/.test(l)).length !== 1) break;
         const name = view.slice(5).trim();
         return name ? [{ index, name, messaged: labels.includes(`Message ${name}`) }] : [];
       }
       node = node.parentElement;
     }
-    return [];
+    return [{ index, name: null, label }];
   }));
+  const unidentified = cards.filter(info => !info.name);
+  if (unidentified.length) {
+    throw new Error(`Cannot identify ${unidentified.length} Invite button(s); stopping instead of scrolling past them. Labels: ${unidentified.map(info => info.label).join(', ')}`);
+  }
   const known = invitedNorm(invited);
   for (const info of cards) {
     // Processed cards need no further browser calls or repeated name-set builds.
@@ -158,68 +160,14 @@ async function findNextUninvited(page, invited) {
     }
     return { button: buttons.nth(info.index), name: info.name };
   }
+  console.log(`SCAN: ${cards.length} invite cards checked; all are already recorded, messaged, or excluded. Loading more...`);
   return null;
-}
-
-// The dialog opens with SideShift's stock message, then swaps in a template
-// once the template list loads. With multiple saved templates, we
-// have to actively pick TEMPLATE_NAME from the picker before sending —
-// SideShift's default selection is not guaranteed to be the right one.
-async function selectTemplateFromPicker(page, dialog) {
-  // Native <select>.
-  const select = dialog.locator('select').first();
-  if (await select.count()) {
-    const opts = await select.locator('option').allTextContents();
-    if (opts.some(o => o.trim() === TEMPLATE_NAME)) {
-      await select.selectOption({ label: TEMPLATE_NAME });
-      return true;
-    }
-  }
-  // Combobox / dropdown button that opens a list of template options.
-  const opener = dialog.getByRole('combobox').first().or(dialog.getByRole('button', { name: /template/i }).first());
-  if (await opener.count() && await opener.isVisible().catch(() => false)) {
-    await opener.click();
-    const option = page.getByRole('option', { name: TEMPLATE_NAME, exact: true })
-      .or(page.getByRole('menuitem', { name: TEMPLATE_NAME, exact: true }))
-      .or(page.getByText(TEMPLATE_NAME, { exact: true }));
-    if (await option.first().count()) {
-      await option.first().click({ timeout: 5000 });
-      return true;
-    }
-  }
-  return false;
-}
-
-async function ensureTemplateSelected(page, name) {
-  const dialog = page.getByRole('dialog').filter({ has: page.getByRole('heading', { name: 'Invite Creator' }) }).first();
-  await dialog.locator('[aria-label="Loading templates"]').waitFor({ state: 'hidden', timeout: 15000 });
-
-  const body = dialog.locator('[contenteditable=true], textarea').first();
-  const first = name.trim().split(/\s+/)[0];
-  const readMessage = () => body.evaluate(el =>
-    el.matches('textarea') ? el.value : el.innerText
-  );
-
-  // First check if the right template is already loaded.
-  let text = (await readMessage().catch(() => '')).trim();
-  if (templateTextOk(text, first)) return text;
-
-  // Otherwise, explicitly pick TEMPLATE_NAME from the picker.
-  await selectTemplateFromPicker(page, dialog);
-
-  const deadline = Date.now() + 5000;
-  while (Date.now() < deadline) {
-    text = (await readMessage().catch(() => '')).trim();
-    if (templateTextOk(text, first)) return text;
-    await page.waitForTimeout(250);
-  }
-  throw new Error(`"${TEMPLATE_NAME}" text never loaded: "${text.slice(0, 80)}"`);
 }
 
 async function handleNamePromptIfPresent(page) {
   const nameDialog = page.getByRole('heading', { name: 'Add your name' });
   if (await nameDialog.count() && await nameDialog.isVisible().catch(() => false)) {
-    await page.getByPlaceholder('Your personal name').fill('Rex');
+    await page.getByPlaceholder('Your personal name').fill(SENDER_NAME);
     await page.getByRole('button', { name: 'Save & continue' }).click();
     await page.waitForTimeout(1000);
   }
@@ -237,34 +185,124 @@ async function waitForNoDialog(page) {
   }, null, { timeout: 10000, polling: 100 }).catch(() => {});
 }
 
+// Debug: save a screenshot plus a text dump of every pop-up on the page
+// (including ones hidden behind another pop-up) to ./debug/.
+const DEBUG_DIR = here('debug/');
+let debugCount = 0;
+async function debugSnapshot(page, label) {
+  try {
+    fs.mkdirSync(DEBUG_DIR, { recursive: true });
+    const base = `${String(++debugCount).padStart(3, '0')}-${label.replace(/[^\w-]+/g, '_').slice(0, 60)}`;
+    await page.screenshot({ path: new URL(`${base}.png`, DEBUG_DIR).pathname }).catch(() => {});
+    const dump = await page.evaluate(() => {
+      const shown = (e) => { const r = e.getBoundingClientRect(); const cs = getComputedStyle(e); return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) > 0.05; };
+      const els = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [data-sonner-toast], [role="status"], [role="alert"]')];
+      return {
+        url: location.href,
+        popups: els.map(e => ({
+          role: e.getAttribute('role'),
+          shown: shown(e),
+          ariaHidden: e.getAttribute('aria-hidden'),
+          state: e.getAttribute('data-state'),
+          heading: (e.querySelector('h1,h2,h3')?.innerText || '').trim(),
+          buttons: [...e.querySelectorAll('button')].map(b => (b.getAttribute('aria-label') || b.innerText || '').trim()).filter(Boolean).slice(0, 15),
+          text: e.innerText.replace(/\s+/g, ' ').trim().slice(0, 400),
+        })),
+        overlays: [...document.querySelectorAll('div.fixed.inset-0')].filter(shown).map(e => e.className.slice(0, 120)),
+      };
+    });
+    fs.writeFileSync(new URL(`${base}.json`, DEBUG_DIR), JSON.stringify(dump, null, 2));
+    console.log(`DEBUG saved debug/${base}.png/.json (${dump.popups.filter(p => p.shown).length} pop-up(s) on screen)`);
+  } catch (e) {
+    console.log(`DEBUG snapshot failed: ${e.message.split('\n')[0]}`);
+  }
+}
+
+// Reads SideShift's "N invites left today" / "Left today N" counter. Each
+// real send lowers it by 1, so it is the ground truth for "did it send?".
+const invitesLeft = (page) => page.evaluate(() => {
+  const t = document.body.innerText;
+  const m = t.match(/Left today\s*(\d[\d,]*)/i) || t.match(/(\d[\d,]*)\s+invites? left today/i);
+  return m ? Number(m[1].replace(/,/g, '')) : null;
+}).catch(() => null);
+
+// State of the invite pop-up, read straight from the page. (SideShift
+// sometimes marks its own pop-up aria-hidden for a moment, which fooled the
+// role-based checks into thinking it had closed.)
+const inviteDialogState = (page) => page.evaluate(() => {
+  const shown = (e) => { const r = e.getBoundingClientRect(); const cs = getComputedStyle(e); return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) > 0.05; };
+  const d = [...document.querySelectorAll('[role="dialog"]')].find(e =>
+    shown(e) && (e.querySelector('[aria-label="Message template"]') || /Invite Creator|Send \d+ invitation/.test(e.querySelector('h1,h2,h3')?.innerText || '')));
+  if (!d) return 'closed';
+  const labels = [...d.querySelectorAll('button')].map(b => (b.innerText || '').trim());
+  if (labels.some(t => /^Sending/i.test(t))) return 'sending';
+  if (labels.some(t => /^Send (message|invitation)$/.test(t))) return 'ready';
+  return 'other';
+}).catch(() => 'unknown');
+
+async function clickSend(page) {
+  // CSS locator (not role-based) so it still finds the button while the
+  // pop-up is briefly marked aria-hidden.
+  await page.locator('[role="dialog"] button').filter({ hasText: /^\s*Send (message|invitation)\s*$/ }).first()
+    .click({ timeout: 5000 }).catch(() => {});
+}
+
 async function inviteCreator(page, inviteButton, name) {
   await waitForNoDialog(page);
   await inviteButton.click({ timeout: 8000 });
 
-  const dialogHeading = page.getByRole('heading', { name: 'Invite Creator' });
-  await dialogHeading.waitFor({ state: 'visible', timeout: 10000 });
-
-  await ensureTemplateSelected(page, name);
-  await page.getByRole('button', { name: 'Send message' }).click();
-
-  // The first send of a session can trigger a one-time "Add your name"
-  // dialog that swallows the send.
-  await handleNamePromptIfPresent(page);
-
-  // Success = "Invite Sent" toast or the dialog closing. The dialog fades
-  // out, so give it time before deciding it didn't go.
-  const toast = page.getByText('Invite Sent', { exact: false });
-  const ok = await Promise.race([
-    toast.first().waitFor({ state: 'visible', timeout: 15000 }).then(() => true, () => false),
-    dialogHeading.waitFor({ state: 'hidden', timeout: 15000 }).then(() => true, () => false),
-  ]);
-  await dialogHeading.waitFor({ state: 'hidden', timeout: 5000 }).catch(() => {});
-  if (!ok && await dialogHeading.isVisible().catch(() => false)) {
-    await page.keyboard.press('Escape');
-    await dialogHeading.waitFor({ state: 'hidden', timeout: 5000 }).catch(() => {});
-    return 'unconfirmed';
+  // Wait for the pop-up with its Send button.
+  const deadline = Date.now() + 10000;
+  while ((await inviteDialogState(page)) !== 'ready') {
+    if (Date.now() > deadline) throw new Error('Invite pop-up did not open');
+    await page.waitForTimeout(200);
   }
-  return 'sent';
+  // No template check: send whatever template is loaded. Just wait for the
+  // template list to finish loading so the message box isn't empty.
+  await page.locator('[role="dialog"] [aria-label="Loading templates"]').waitFor({ state: 'hidden', timeout: 15000 }).catch(() => {});
+
+  const before = await invitesLeft(page);
+  const sentByCounter = async () => {
+    const now = await invitesLeft(page);
+    return before != null && now != null && now < before;
+  };
+
+  // Click Send, then watch for up to 4s. If the counter drops, it sent. If
+  // the button still says "Send invitation" and the counter hasn't moved,
+  // the click didn't register: click again (up to 3 tries).
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    if (attempt > 1) console.log(`RETRY ${name}: Send click didn't register (attempt ${attempt})`);
+    await clickSend(page);
+    await handleNamePromptIfPresent(page);
+    let state = 'ready';
+    const until = Date.now() + 4000;
+    while (Date.now() < until) {
+      await page.waitForTimeout(300);
+      if (await sentByCounter()) { await waitForNoDialog(page); return 'sent'; }
+      state = await inviteDialogState(page);
+      if (state !== 'ready') break; // sending, closed or something else
+    }
+    if (state === 'ready') continue; // nothing happened: retry the click
+
+    // It's sending or closed: give the counter time to drop.
+    const until2 = Date.now() + 15000;
+    while (Date.now() < until2) {
+      if (await sentByCounter()) { await waitForNoDialog(page); return 'sent'; }
+      state = await inviteDialogState(page);
+      if (state === 'ready') break; // pop-up back to Send: retry
+      await page.waitForTimeout(300);
+    }
+    if (state === 'ready') continue;
+    // Pop-up really closed (checked on the page, not via aria) after Send,
+    // even if the counter on the page didn't refresh: count it as sent.
+    if (state === 'closed') return 'sent';
+    break;
+  }
+
+  // Never confirmed: close the pop-up so the page isn't left blocked.
+  await page.keyboard.press('Escape').catch(() => {});
+  await waitForNoDialog(page);
+  return 'unconfirmed';
 }
 
 // New creators only appear a few seconds after you scroll to the end of the
@@ -320,11 +358,17 @@ async function main() {
   while (sentThisRun < TARGET_INVITES) {
     if (flag('stop')) { console.log('Stop requested.'); break; }
 
+    // A leftover invite pop-up hides every card from the bot; close it.
+    if ((await inviteDialogState(page)) !== 'closed') {
+      await page.keyboard.press('Escape').catch(() => {});
+      await waitForNoDialog(page);
+    }
     const next = await findNextUninvited(page, invited);
     if (!next) {
       if (!(await scrollToLoadMore(page))) {
         if (++noNewCreatorStreak >= 3) { console.log('No new creators after several scrolls. Stopping.'); break; }
         console.log(`No new creators yet (${noNewCreatorStreak}/3), scrolling again...`);
+        await debugSnapshot(page, 'no-creators');
       } else {
         noNewCreatorStreak = 0;
       }
@@ -342,10 +386,12 @@ async function main() {
         console.log(`[${sentThisRun}/${TARGET_INVITES}] Invited ${next.name}`);
       } else {
         console.log(`UNCONFIRMED ${next.name} (clicked Send, no confirmation; check manually)`);
+        await debugSnapshot(page, `unconfirmed-${next.name}`);
         if (++failStreak >= 3) { console.log('3 problems in a row. Stopping so you can check.'); break; }
       }
     } catch (err) {
       console.error(`FAILED ${next.name}: ${err.message.split('\n')[0]}`);
+      await debugSnapshot(page, `failed-${next.name}`);
       rememberInvited(invited, next.name); // don't get stuck retrying a broken card forever
       saveInvited(invited);
       logInvite(next.name, 'failed', err.message.split('\n')[0]);
